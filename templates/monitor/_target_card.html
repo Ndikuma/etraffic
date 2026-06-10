@@ -1,0 +1,33 @@
+<div class="target-card" id="card-{{ t.pk }}" data-id="{{ t.pk }}">
+  <div class="target-card-header">
+    <div>
+      <div class="target-label">{{ t.label|default:t.url }}</div>
+      <div class="target-url">{{ t.url }}</div>
+    </div>
+    <div style="display:flex;align-items:center;gap:8px;">
+      <span class="status-dot {% if t.is_up %}online{% elif t.is_up == False %}offline{% else %}unknown{% endif %}" id="dot-{{ t.pk }}"></span>
+      <span id="stxt-{{ t.pk }}" style="font-size:11px;color:var(--text-muted);">Connecting…</span>
+    </div>
+  </div>
+  <div class="target-metrics">
+    <div class="metric"><span class="metric-label">HTTP</span><span class="metric-val" id="m-status-{{ t.pk }}">{% if t.last_status %}{{ t.last_status }}{% else %}—{% endif %}</span></div>
+    <div class="metric"><span class="metric-label">Response</span><span class="metric-val" id="m-ms-{{ t.pk }}">{% if t.last_ms %}{{ t.last_ms }}ms{% else %}—{% endif %}</span></div>
+    <div class="metric"><span class="metric-label">TLS</span><span class="metric-val" id="m-tls-{{ t.pk }}">{{ t.last_tls|default:"—" }}</span></div>
+    <div class="metric"><span class="metric-label">Cert</span><span class="metric-val" id="m-cert-{{ t.pk }}">—</span></div>
+    <div class="metric"><span class="metric-label">Checked</span><span class="metric-val" id="m-time-{{ t.pk }}">{% if t.last_checked %}{{ t.last_checked|date:"H:i:s" }}{% else %}—{% endif %}</span></div>
+  </div>
+  <div style="padding:4px 16px 6px;">
+    <canvas id="spark-{{ t.pk }}" height="36" style="width:100%;display:block;"></canvas>
+  </div>
+  <div class="check-log" id="log-{{ t.pk }}">
+    <div class="check-row-wait">Waiting for first check…</div>
+  </div>
+  <div class="target-footer">
+    <button id="btn-{{ t.pk }}" class="btn btn-primary" style="font-size:11px;padding:5px 12px;"
+      onclick="toggleMonitor({{ t.pk }})">⏹ Stop</button>
+    <button class="btn btn-ghost" style="font-size:11px;padding:5px 12px;"
+      onclick="showHistory({{ t.pk }}, '{{ t.label|default:t.url|escapejs }}')">History</button>
+    <button class="btn btn-ghost" style="font-size:11px;padding:5px 12px;color:var(--red);border-color:var(--red);"
+      onclick="removeTarget({{ t.pk }})">Remove</button>
+  </div>
+</div>

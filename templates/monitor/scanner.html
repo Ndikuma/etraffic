@@ -1,0 +1,179 @@
+{% extends "monitor/base.html" %}
+{% block title %}Network Scanner — eTraffic{% endblock %}
+{% block page_title %}Network Scanner{% endblock %}
+
+{% block content %}
+
+<div class="panel" style="margin-bottom:20px;">
+  <div class="panel-header">
+    <span class="panel-title">New Scan</span>
+    <span class="tool-badge">WebSocket · Live</span>
+  </div>
+  <div class="panel-body">
+    <p style="font-size:12px;color:var(--text-muted);margin-bottom:14px;">
+      Full security scan: DNS → Port scan → TLS inspection → HTTP headers → Security score. Results stream live.
+    </p>
+    <div style="display:flex;gap:8px;">
+      <input id="scanTarget" type="text" class="tool-input" placeholder="domain or IP — e.g. github.com, 10.0.1.10" style="max-width:400px;"/>
+      <button id="scanBtn" class="btn btn-primary" onclick="startScan()">Start Scan</button>
+    </div>
+    <div id="scanStatus" class="ws-status" style="display:none;margin-top:10px;"></div>
+  </div>
+</div>
+
+<!-- Live scan results -->
+<div id="liveScan" style="display:none;">
+  <div class="grid-2">
+    <div>
+      <div id="dnsPanel"     class="result-panel" style="display:none;margin-bottom:12px;"><div class="result-title">DNS</div><div id="dnsBody"></div></div>
+      <div id="portsPanel"   class="result-panel" style="display:none;margin-bottom:12px;"><div class="result-title">Open Ports</div><div id="portsBody"></div></div>
+      <div id="tlsPanel"     class="result-panel" style="display:none;margin-bottom:12px;"><div class="result-title">TLS Certificate</div><div id="tlsBody"></div></div>
+    </div>
+    <div>
+      <div id="headersPanel" class="result-panel" style="display:none;margin-bottom:12px;"><div class="result-title">HTTP Security Headers</div><div id="headersBody"></div></div>
+      <div id="scorePanel"   class="result-panel" style="display:none;margin-bottom:12px;"><div class="result-title">Security Score</div><div id="scoreBody"></div></div>
+    </div>
+  </div>
+</div>
+
+<!-- Past scans -->
+{% if scans %}
+<div class="panel">
+  <div class="panel-header"><span class="panel-title">Recent Scans</span></div>
+  <div style="padding:8px 0;">
+    {% for scan in scans %}
+    <div class="scan-card">
+      <div style="flex:1;">
+        <div class="scan-target">{{ scan.target }}</div>
+        <div class="scan-meta">
+          {{ scan.started_at|date:"Y-m-d H:i" }} · {{ scan.get_status_display }}
+          {% if scan.findings_count %} · {{ scan.findings_count }} finding{{ scan.findings_count|pluralize }}{% endif %}
+          {% if scan.initiated_by %} · by {{ scan.initiated_by.username }}{% endif %}
+        </div>
+      </div>
+      {% if scan.score is not None %}
+      {% with s=scan.score %}
+      <div class="scan-score {% if s >= 90 %}a{% elif s >= 80 %}b{% elif s >= 65 %}c{% elif s >= 50 %}d{% else %}f{% endif %}">
+        {{ s }}
+      </div>
+      {% endwith %}
+      {% endif %}
+      <button class="btn btn-ghost" style="font-size:11px;padding:4px 10px;"
+        onclick="document.getElementById('scanTarget').value='{{ scan.target }}';startScan()">Re-scan</button>
+    </div>
+    {% endfor %}
+  </div>
+</div>
+{% endif %}
+
+{% endblock %}
+
+{% block extra_js %}
+<script>
+const CSRF = '{{ csrf_token }}';
+let scanWs = null;
+
+async function startScan() {
+  const target = document.getElementById('scanTarget').value.trim();
+  if (!target) return;
+
+  // Reset
+  ['dns','ports','tls','headers','score'].forEach(id => {
+    document.getElementById(id+'Panel').style.display='none';
+    document.getElementById(id+'Body').innerHTML='';
+  });
+  document.getElementById('liveScan').style.display='block';
+
+  // Create DB record
+  await fetch('/scanner/start/', {
+    method:'POST', headers:{'Content-Type':'application/json','X-CSRFToken':CSRF},
+    body: JSON.stringify({target})
+  });
+
+  setScanStatus(`Scanning ${target}…`,'info');
+  document.getElementById('scanBtn').disabled=true;
+  document.getElementById('scanBtn').textContent='Scanning…';
+
+  if (scanWs) scanWs.close();
+  const proto = location.protocol==='https:'?'wss':'ws';
+  scanWs = new WebSocket(`${proto}://${location.host}/ws/inspect/`);
+
+  scanWs.onopen = () => scanWs.send(JSON.stringify({domain: target}));
+  scanWs.onmessage = (e) => handleScanMsg(JSON.parse(e.data));
+  scanWs.onclose = () => {
+    document.getElementById('scanBtn').disabled=false;
+    document.getElementById('scanBtn').textContent='Start Scan';
+  };
+}
+
+function handleScanMsg(msg) {
+  switch(msg.event) {
+    case 'status': setScanStatus(msg.message,'info'); break;
+    case 'dns':
+      show('dnsPanel');
+      document.getElementById('dnsBody').innerHTML =
+        `<div class="kv-row"><span class="kv-key">Domain</span><span class="kv-val mono">${msg.domain}</span></div>` +
+        msg.ips.map(ip=>`<div class="kv-row"><span class="kv-key">IP</span><span class="kv-val mono">${ip}</span></div>`).join('');
+      break;
+    case 'rdns':
+      if(msg.hostname) document.getElementById('dnsBody').innerHTML +=
+        `<div class="kv-row"><span class="kv-key">Reverse DNS</span><span class="kv-val mono">${msg.hostname}</span></div>`;
+      break;
+    case 'ports':
+      show('portsPanel');
+      document.getElementById('portsBody').innerHTML = msg.open.length===0
+        ? '<div style="padding:10px 16px;font-size:12px;color:var(--green);">No risky ports open</div>'
+        : msg.open.map(p=>`<div class="kv-row"><span class="kv-key mono">${p.port}</span><span class="kv-val">${p.service} <span class="pill pill-${p.risk==='high'?'red':p.risk==='medium'?'orange':'gray'}">${p.risk}</span></span></div>`).join('');
+      break;
+    case 'tls':
+      show('tlsPanel');
+      if(!msg.valid) {
+        document.getElementById('tlsBody').innerHTML=`<div style="padding:10px 16px;color:var(--red);font-size:12px;">⚠ ${msg.error||'TLS unavailable'}</div>`;
+      } else {
+        const dc=msg.expired?'var(--red)':msg.expiring_soon?'var(--orange)':'var(--green)';
+        document.getElementById('tlsBody').innerHTML=`
+          <div class="kv-row"><span class="kv-key">Version</span><span class="kv-val mono">${msg.version}</span></div>
+          <div class="kv-row"><span class="kv-key">Cipher</span><span class="kv-val mono" style="font-size:11px;">${msg.cipher||'—'}</span></div>
+          <div class="kv-row"><span class="kv-key">Subject CN</span><span class="kv-val mono">${msg.subject_cn||'—'}</span></div>
+          <div class="kv-row"><span class="kv-key">Issuer</span><span class="kv-val">${msg.issuer_o||'—'}</span></div>
+          <div class="kv-row"><span class="kv-key">Expires</span><span class="kv-val" style="color:${dc};">${msg.not_after} (${msg.days_left}d)</span></div>
+          ${msg.san&&msg.san.length?`<div class="kv-row"><span class="kv-key">SANs</span><span class="kv-val mono" style="font-size:11px;">${msg.san.join(', ')}</span></div>`:''}`;
+      }
+      break;
+    case 'headers':
+      show('headersPanel');
+      let h=`<div class="kv-row"><span class="kv-key">HTTPS Redirect</span><span class="kv-val">${msg.https_redirect?'<span class="pill pill-green">Yes</span>':'<span class="pill pill-red">No</span>'}</span></div>`;
+      if(msg.server) h+=`<div class="kv-row"><span class="kv-key">Server</span><span class="kv-val mono">${msg.server}</span></div>`;
+      if(msg.present&&msg.present.length) h+='<div style="padding:6px 16px;font-size:10px;color:var(--green);font-weight:700;">PRESENT</div>'+msg.present.map(x=>`<div class="kv-row"><span class="kv-key mono" style="color:var(--green);">✓ ${x.header}</span><span class="kv-val mono" style="font-size:11px;color:var(--text-muted);">${x.value}</span></div>`).join('');
+      if(msg.missing&&msg.missing.length) h+='<div style="padding:6px 16px;font-size:10px;color:var(--red);font-weight:700;">MISSING</div>'+msg.missing.map(x=>`<div class="kv-row"><span class="kv-key mono" style="color:var(--red);">✗ ${x}</span></div>`).join('');
+      document.getElementById('headersBody').innerHTML=h;
+      break;
+    case 'score':
+      show('scorePanel');
+      const pct=msg.score, color=pct>=80?'var(--green)':pct>=50?'var(--orange)':'var(--red)';
+      const grade=pct>=90?'A':pct>=80?'B':pct>=65?'C':pct>=50?'D':'F';
+      document.getElementById('scoreBody').innerHTML=`
+        <div style="display:flex;align-items:center;gap:20px;padding:14px 16px;">
+          <div style="font-size:52px;font-weight:800;color:${color};line-height:1;">${grade}</div>
+          <div>
+            <div style="font-size:28px;font-weight:700;color:${color};">${pct}<span style="font-size:14px;color:var(--text-muted);">/100</span></div>
+            <div class="score-bar-track"><div class="score-bar-fill" style="width:${pct}%;background:${color};"></div></div>
+          </div>
+        </div>
+        <div style="padding:0 16px 12px;">
+          ${msg.findings.map(f=>`<div class="finding finding-${f.severity}"><span class="finding-sev">${f.severity.toUpperCase()}</span><span>${f.text}</span></div>`).join('')}
+        </div>`;
+      break;
+    case 'done': setScanStatus('Scan complete','ok'); break;
+    case 'error': setScanStatus(msg.message,'error'); break;
+  }
+}
+
+function setScanStatus(msg,type) {
+  const el=document.getElementById('scanStatus');
+  el.style.display='block'; el.className='ws-status ws-'+type; el.textContent=msg;
+}
+function show(id) { document.getElementById(id).style.display='block'; }
+document.getElementById('scanTarget').addEventListener('keydown',e=>{if(e.key==='Enter')startScan();});
+</script>
+{% endblock %}

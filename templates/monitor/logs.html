@@ -1,0 +1,331 @@
+{% extends "monitor/base.html" %}
+{% load monitor_tags %}
+{% block title %}Live Traffic Logs — eTraffic{% endblock %}
+{% block page_title %}Live Traffic Logs{% endblock %}
+
+{% block content %}
+
+<!-- Controls bar -->
+<div style="display:flex;align-items:center;gap:10px;margin-bottom:16px;flex-wrap:wrap;">
+  <div style="display:flex;align-items:center;gap:8px;">
+    <span class="live-dot" id="logsDot" style="background:var(--text-muted);"></span>
+    <span id="logsStatus" style="font-size:12px;color:var(--text-muted);">Connecting…</span>
+  </div>
+  <button id="pauseBtn" class="btn btn-ghost" onclick="togglePause()" style="font-size:12px;padding:5px 12px;">⏸ Pause</button>
+  <button class="btn btn-ghost" onclick="clearTable()" style="font-size:12px;padding:5px 12px;">✕ Clear</button>
+  <span id="logCount" style="font-size:12px;color:var(--text-muted);margin-left:4px;">0 logs</span>
+
+  <!-- Inline filters -->
+  <div style="margin-left:auto;display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+    <input id="filterDomain" type="text" placeholder="Filter domain…" class="tool-input" style="min-width:160px;padding:5px 10px;font-size:12px;" oninput="applyFilter()"/>
+    <select id="filterAlert" class="tool-input" style="min-width:130px;padding:5px 10px;font-size:12px;" onchange="applyFilter()">
+      <option value="">All alerts</option>
+      <option value="NONE">Clean</option>
+      <option value="HTTP_DETECTED">HTTP Detected</option>
+      <option value="WEAK_TLS">Weak TLS</option>
+      <option value="UNKNOWN_DOMAIN">Suspicious Domain</option>
+      <option value="CERT_ANOMALY">Cert Anomaly</option>
+    </select>
+    <select id="filterProtocol" class="tool-input" style="min-width:100px;padding:5px 10px;font-size:12px;" onchange="applyFilter()">
+      <option value="">All protocols</option>
+      <option value="HTTPS">HTTPS</option>
+      <option value="HTTP">HTTP</option>
+    </select>
+    <select id="filterServer" class="tool-input" style="min-width:130px;padding:5px 10px;font-size:12px;" onchange="applyFilter()">
+      <option value="">All servers</option>
+      {% for s in servers %}<option value="{{ s.id }}">{{ s.name }}</option>{% endfor %}
+    </select>
+  </div>
+</div>
+
+<!-- Main layout: table + discovery panel -->
+<div style="display:grid;grid-template-columns:1fr 340px;gap:16px;align-items:start;">
+
+  <!-- Live log table -->
+  <div class="panel" style="overflow:hidden;">
+    <div class="table-wrap" style="max-height:calc(100vh - 200px);overflow-y:auto;" id="tableWrap">
+      <table id="logTable">
+        <thead>
+          <tr>
+            <th>Time</th>
+            <th>Domain</th>
+            <th>Protocol</th>
+            <th>TLS</th>
+            <th>Source IP</th>
+            <th>Country</th>
+            <th>Server</th>
+            <th>Alert</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody id="logBody">
+          <tr id="emptyRow"><td colspan="9" style="text-align:center;padding:40px;color:var(--text-muted);">Waiting for logs…</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- Endpoint discovery panel -->
+  <div id="discoveryPanel" style="position:sticky;top:80px;">
+    <div class="panel">
+      <div class="panel-header">
+        <span class="panel-title">⬡ Endpoint Info</span>
+        <span id="discoverSpinner" style="display:none;font-size:11px;color:var(--text-muted);">scanning…</span>
+      </div>
+      <div id="discoveryBody" style="padding:16px;font-size:12px;color:var(--text-muted);">
+        Click any domain row to inspect it.
+      </div>
+    </div>
+
+    <!-- Mini stats -->
+    <div class="panel" style="margin-top:12px;">
+      <div class="panel-header"><span class="panel-title">Session Stats</span></div>
+      <div style="padding:14px 16px;display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+        <div><div style="font-size:10px;color:var(--text-muted);text-transform:uppercase;letter-spacing:.4px;">Total</div><div style="font-size:22px;font-weight:700;color:var(--accent);" id="ss-total">0</div></div>
+        <div><div style="font-size:10px;color:var(--text-muted);text-transform:uppercase;letter-spacing:.4px;">Alerts</div><div style="font-size:22px;font-weight:700;color:var(--red);" id="ss-alerts">0</div></div>
+        <div><div style="font-size:10px;color:var(--text-muted);text-transform:uppercase;letter-spacing:.4px;">HTTP</div><div style="font-size:22px;font-weight:700;color:var(--orange);" id="ss-http">0</div></div>
+        <div><div style="font-size:10px;color:var(--text-muted);text-transform:uppercase;letter-spacing:.4px;">Weak TLS</div><div style="font-size:22px;font-weight:700;color:var(--yellow);" id="ss-weak">0</div></div>
+      </div>
+    </div>
+  </div>
+
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script>
+const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+let ws = null, paused = false, rowCount = 0;
+let ssTotal=0, ssAlerts=0, ssHttp=0, ssWeak=0;
+
+// ── Connect ───────────────────────────────────────────────────────────────────
+function connect() {
+  ws = new WebSocket(`${proto}://${location.host}/ws/logs/`);
+
+  ws.onopen = () => setStatus(true, 'Live');
+
+  ws.onmessage = (e) => {
+    const msg = JSON.parse(e.data);
+    if (msg.event === 'init') {
+      msg.logs.forEach(l => addRow(l, false));
+    } else if (msg.event === 'new_log') {
+      if (!paused) addRow(msg, true);
+    } else if (msg.event === 'discover_start') {
+      document.getElementById('discoverSpinner').style.display = 'inline';
+      document.getElementById('discoveryBody').innerHTML = `<span style="color:var(--text-muted);">Resolving ${msg.domain}…</span>`;
+    } else if (msg.event === 'discover_done') {
+      document.getElementById('discoverSpinner').style.display = 'none';
+      renderDiscovery(msg);
+    }
+  };
+
+  ws.onclose = () => {
+    setStatus(false, 'Reconnecting…');
+    setTimeout(connect, 4000);
+  };
+  ws.onerror = () => ws.close();
+}
+
+// ── Row builder ───────────────────────────────────────────────────────────────
+const ALERT_PILL = {
+  'NONE':           '<span class="pill pill-gray">Clean</span>',
+  'HTTP_DETECTED':  '<span class="pill pill-red">HTTP</span>',
+  'WEAK_TLS':       '<span class="pill pill-orange">Weak TLS</span>',
+  'UNKNOWN_DOMAIN': '<span class="pill pill-purple">Suspicious</span>',
+  'CERT_ANOMALY':   '<span class="pill pill-red">Cert</span>',
+  'INSECURE_API':   '<span class="pill pill-yellow">Insecure API</span>',
+};
+const PROTO_PILL = {
+  'HTTPS':   '<span class="pill pill-green">HTTPS</span>',
+  'HTTP':    '<span class="pill pill-red">HTTP</span>',
+  'UNKNOWN': '<span class="pill pill-gray">?</span>',
+};
+const TLS_PILL = {
+  'TLS1.3': '<span class="pill pill-green">TLS 1.3</span>',
+  'TLS1.2': '<span class="pill pill-blue">TLS 1.2</span>',
+  'TLS1.1': '<span class="pill pill-orange">TLS 1.1</span>',
+  'TLS1.0': '<span class="pill pill-orange">TLS 1.0</span>',
+  'NONE':   '<span class="pill pill-red">None</span>',
+  'UNKNOWN':'<span class="pill pill-gray">?</span>',
+};
+
+function addRow(log, prepend) {
+  // Remove empty placeholder
+  const empty = document.getElementById('emptyRow');
+  if (empty) empty.remove();
+
+  const tbody = document.getElementById('logBody');
+  const ts    = new Date(log.timestamp);
+  const timeStr = ts.toLocaleTimeString();
+
+  const tr = document.createElement('tr');
+  tr.dataset.alert    = log.alert;
+  tr.dataset.protocol = log.protocol;
+  tr.dataset.domain   = log.domain.toLowerCase();
+  tr.dataset.server   = log.server_id;
+  if (log.alert !== 'NONE') tr.classList.add('row-alert');
+
+  tr.innerHTML = `
+    <td style="font-family:monospace;font-size:11px;color:var(--text-muted);white-space:nowrap;">${timeStr}</td>
+    <td class="domain-cell" style="max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer;color:var(--accent);"
+        title="${log.domain}" onclick="discoverDomain('${log.domain}')">${log.domain}</td>
+    <td>${PROTO_PILL[log.protocol] || log.protocol}</td>
+    <td>${TLS_PILL[log.tls_version] || log.tls_version}</td>
+    <td style="font-family:monospace;font-size:11px;">${log.source_ip || '—'}</td>
+    <td style="font-size:11px;">${log.country || '—'}</td>
+    <td style="font-size:11px;color:var(--text-muted);">${log.server_name}</td>
+    <td>${ALERT_PILL[log.alert] || log.alert}</td>
+    <td><button class="btn btn-ghost" style="font-size:10px;padding:2px 7px;" onclick="discoverDomain('${log.domain}')">⬡</button></td>
+  `;
+
+  if (prepend) {
+    tbody.prepend(tr);
+    tr.style.animation = 'rowFlash .6s ease';
+    // Keep max 500 rows
+    while (tbody.children.length > 500) tbody.removeChild(tbody.lastChild);
+  } else {
+    tbody.appendChild(tr);
+  }
+
+  // Session stats
+  rowCount++; ssTotal++;
+  if (log.alert !== 'NONE') ssAlerts++;
+  if (log.alert === 'HTTP_DETECTED') ssHttp++;
+  if (log.alert === 'WEAK_TLS') ssWeak++;
+  updateStats();
+  applyFilter();
+}
+
+function updateStats() {
+  document.getElementById('logCount').textContent  = `${rowCount} logs`;
+  document.getElementById('ss-total').textContent  = ssTotal;
+  document.getElementById('ss-alerts').textContent = ssAlerts;
+  document.getElementById('ss-http').textContent   = ssHttp;
+  document.getElementById('ss-weak').textContent   = ssWeak;
+}
+
+// ── Filters ───────────────────────────────────────────────────────────────────
+function applyFilter() {
+  const domain   = document.getElementById('filterDomain').value.toLowerCase();
+  const alert    = document.getElementById('filterAlert').value;
+  const protocol = document.getElementById('filterProtocol').value;
+  const server   = document.getElementById('filterServer').value;
+
+  document.querySelectorAll('#logBody tr[data-alert]').forEach(tr => {
+    const show =
+      (!domain   || tr.dataset.domain.includes(domain)) &&
+      (!alert    || tr.dataset.alert === alert) &&
+      (!protocol || tr.dataset.protocol === protocol) &&
+      (!server   || tr.dataset.server === server);
+    tr.style.display = show ? '' : 'none';
+  });
+}
+
+// ── Pause / Clear ─────────────────────────────────────────────────────────────
+function togglePause() {
+  paused = !paused;
+  const btn = document.getElementById('pauseBtn');
+  btn.textContent = paused ? '▶ Resume' : '⏸ Pause';
+  btn.style.color = paused ? 'var(--orange)' : '';
+  setStatus(!paused, paused ? 'Paused' : 'Live');
+}
+
+function clearTable() {
+  document.getElementById('logBody').innerHTML =
+    '<tr id="emptyRow"><td colspan="9" style="text-align:center;padding:40px;color:var(--text-muted);">Cleared — waiting for new logs…</td></tr>';
+  rowCount=0; ssTotal=0; ssAlerts=0; ssHttp=0; ssWeak=0;
+  updateStats();
+}
+
+// ── Endpoint Discovery ────────────────────────────────────────────────────────
+function discoverDomain(domain) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  ws.send(JSON.stringify({action: 'discover', domain}));
+}
+
+function renderDiscovery(d) {
+  if (d.error) {
+    document.getElementById('discoveryBody').innerHTML =
+      `<span style="color:var(--red);">Error: ${d.error}</span>`;
+    return;
+  }
+
+  const geo = d.geo || {};
+  const tls = d.tls || {};
+
+  const tlsColor = !tls.valid ? 'var(--red)'
+    : tls.version === 'TLSv1.3' ? 'var(--green)'
+    : tls.version === 'TLSv1.2' ? 'var(--accent)'
+    : 'var(--orange)';
+
+  const daysColor = tls.expired ? 'var(--red)'
+    : (tls.days_left !== null && tls.days_left <= 30) ? 'var(--orange)'
+    : 'var(--green)';
+
+  let html = `
+    <div style="font-size:13px;font-weight:600;color:var(--text);margin-bottom:10px;font-family:monospace;">${d.domain}</div>
+  `;
+
+  // IPs
+  if (d.ips && d.ips.length) {
+    html += d.ips.map(ip =>
+      `<div class="kv-row"><span class="kv-key">IP</span><span class="kv-val mono">${ip}</span></div>`
+    ).join('');
+  }
+  if (d.rdns) html += `<div class="kv-row"><span class="kv-key">rDNS</span><span class="kv-val mono" style="font-size:11px;">${d.rdns}</span></div>`;
+
+  // Geo
+  if (geo.country) {
+    html += `<div class="kv-row"><span class="kv-key">Country</span><span class="kv-val">${geo.country} ${geo.country_code ? '('+geo.country_code+')' : ''}</span></div>`;
+    if (geo.city) html += `<div class="kv-row"><span class="kv-key">City</span><span class="kv-val">${geo.city}</span></div>`;
+    if (geo.org)  html += `<div class="kv-row"><span class="kv-key">Org / ASN</span><span class="kv-val" style="font-size:11px;">${geo.org}</span></div>`;
+    if (geo.lat)  html += `<div class="kv-row"><span class="kv-key">Coords</span><span class="kv-val mono" style="font-size:11px;">${geo.lat}, ${geo.lon}</span></div>`;
+  }
+
+  // TLS
+  if (tls.version) {
+    html += `<div class="kv-row"><span class="kv-key">TLS</span><span class="kv-val mono" style="color:${tlsColor};">${tls.version}</span></div>`;
+    if (tls.subject_cn) html += `<div class="kv-row"><span class="kv-key">Cert CN</span><span class="kv-val mono" style="font-size:11px;">${tls.subject_cn}</span></div>`;
+    if (tls.days_left !== null && tls.days_left !== undefined)
+      html += `<div class="kv-row"><span class="kv-key">Cert Expiry</span><span class="kv-val" style="color:${daysColor};">${tls.days_left}d left</span></div>`;
+  } else {
+    html += `<div class="kv-row"><span class="kv-key">TLS</span><span class="kv-val" style="color:var(--red);">Not available</span></div>`;
+  }
+
+  // Open ports
+  if (d.ports && d.ports.length) {
+    html += `<div style="margin-top:8px;font-size:10px;color:var(--text-muted);text-transform:uppercase;letter-spacing:.5px;padding:0 0 4px;">Open Ports</div>`;
+    html += d.ports.map(p =>
+      `<div class="kv-row"><span class="kv-key mono">${p.port}</span><span class="kv-val">${p.service} <span class="pill pill-${p.risk==='high'?'red':p.risk==='medium'?'orange':'gray'}" style="font-size:10px;">${p.risk}</span></span></div>`
+    ).join('');
+  }
+
+  html += `<div style="margin-top:10px;">
+    <button class="btn btn-ghost" style="font-size:11px;padding:4px 10px;width:100%;"
+      onclick="window.open('https://www.shodan.io/host/${(d.ips||[''])[0]}','_blank')">View on Shodan ↗</button>
+  </div>`;
+
+  document.getElementById('discoveryBody').innerHTML = html;
+}
+
+// ── Status indicator ──────────────────────────────────────────────────────────
+function setStatus(connected, label) {
+  const dot = document.getElementById('logsDot');
+  const lbl = document.getElementById('logsStatus');
+  dot.style.background = connected ? 'var(--green)' : 'var(--red)';
+  dot.style.animation  = connected ? 'pulse 2s infinite' : 'none';
+  lbl.textContent      = label;
+  lbl.style.color      = connected ? 'var(--green)' : 'var(--text-muted)';
+}
+
+connect();
+</script>
+
+<style>
+@keyframes rowFlash {
+  0%   { background: rgba(88,166,255,.18); }
+  100% { background: transparent; }
+}
+tr.row-alert { border-left: 3px solid var(--red); }
+</style>
+{% endblock %}

@@ -1,0 +1,125 @@
+{% extends "monitor/base.html" %}
+{% block title %}Live Events — eTraffic{% endblock %}
+{% block page_title %}Live Security Events{% endblock %}
+
+{% block content %}
+
+<form method="get" class="filter-bar">
+  <div class="filter-group">
+    <label>Severity</label>
+    <select name="severity">
+      <option value="">All</option>
+      {% for val,label in severity_choices %}
+      <option value="{{ val }}" {% if filters.severity == val %}selected{% endif %}>{{ label }}</option>
+      {% endfor %}
+    </select>
+  </div>
+  <div class="filter-group">
+    <label>Type</label>
+    <select name="type">
+      <option value="">All types</option>
+      {% for val,label in type_choices %}
+      <option value="{{ val }}" {% if filters.type == val %}selected{% endif %}>{{ label }}</option>
+      {% endfor %}
+    </select>
+  </div>
+  <div class="filter-group">
+    <label>Status</label>
+    <select name="acked">
+      <option value="">All</option>
+      <option value="0" {% if filters.acked == "0" %}selected{% endif %}>Unacknowledged</option>
+      <option value="1" {% if filters.acked == "1" %}selected{% endif %}>Acknowledged</option>
+    </select>
+  </div>
+  <button type="submit" class="btn btn-primary">Filter</button>
+  <a href="{% url 'events' %}" class="btn btn-ghost">Reset</a>
+</form>
+
+<div class="panel">
+  <div class="panel-header">
+    <span class="panel-title">{{ total }} event{{ total|pluralize }}</span>
+    {% if unacked %}<span class="pill pill-red">{{ unacked }} unacknowledged</span>{% endif %}
+  </div>
+
+  {% if events %}
+  <div id="eventList">
+    {% for ev in events %}
+    <div class="event-row sev-{{ ev.severity }}" id="ev-{{ ev.id }}">
+      <div class="event-sev-bar"></div>
+      <div class="event-body">
+        <div class="event-title">{{ ev.title }}</div>
+        <div class="event-meta">
+          <span>{% include "monitor/_alert_pill.html" with alert=ev.severity label=ev.severity %}</span>
+          <span>{{ ev.get_event_type_display }}</span>
+          {% if ev.source %}<span style="font-family:monospace;">{{ ev.source }}</span>{% endif %}
+          <span>{{ ev.timestamp|date:"Y-m-d H:i:s" }}</span>
+        </div>
+        {% if ev.detail %}<div class="event-detail">{{ ev.detail|truncatechars:200 }}</div>{% endif %}
+      </div>
+      <div class="event-actions">
+        {% if not ev.acknowledged %}
+        <button class="ack-btn" onclick="ackEvent({{ ev.id }})">Acknowledge</button>
+        {% else %}
+        <span style="font-size:11px;color:var(--green);">✓ Acked</span>
+        {% endif %}
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+  {% else %}
+  <div class="empty-state"><div class="empty-icon">✓</div><p>No events match your filters</p></div>
+  {% endif %}
+</div>
+
+{% if pages %}
+<div class="pagination">
+  {% for p in pages %}
+  <a href="?page={{ p }}&severity={{ filters.severity|default:'' }}&type={{ filters.type|default:'' }}&acked={{ filters.acked|default:'' }}"
+     class="page-btn {% if p == page %}active{% endif %}">{{ p }}</a>
+  {% endfor %}
+</div>
+{% endif %}
+
+{% endblock %}
+
+{% block extra_js %}
+<script>
+const CSRF = '{{ csrf_token }}';
+
+async function ackEvent(id) {
+  await fetch(`/events/${id}/ack/`, { method:'POST', headers:{'X-CSRFToken':CSRF} });
+  const row = document.getElementById('ev-' + id);
+  if (row) {
+    row.querySelector('.event-actions').innerHTML = '<span style="font-size:11px;color:var(--green);">✓ Acked</span>';
+    row.style.opacity = '.5';
+  }
+}
+
+// Prepend new live events to the list
+window.onDashMessage = function(msg) {
+  if (msg.event !== 'new_event') return;
+  const list = document.getElementById('eventList');
+  if (!list) return;
+  const colors = { critical:'var(--red)',high:'var(--red)',medium:'var(--orange)',low:'var(--yellow)',info:'var(--accent)' };
+  const color  = colors[msg.severity] || 'var(--accent)';
+  const div    = document.createElement('div');
+  div.className = `event-row sev-${msg.severity}`;
+  div.id = 'ev-' + msg.id;
+  div.innerHTML = `
+    <div class="event-sev-bar"></div>
+    <div class="event-body">
+      <div class="event-title">${msg.title}</div>
+      <div class="event-meta">
+        <span style="color:${color};font-weight:700;">${msg.severity.toUpperCase()}</span>
+        <span style="font-family:monospace;">${msg.source||''}</span>
+        <span>${new Date(msg.timestamp).toLocaleString()}</span>
+      </div>
+    </div>
+    <div class="event-actions">
+      <button class="ack-btn" onclick="ackEvent(${msg.id})">Acknowledge</button>
+    </div>
+  `;
+  list.prepend(div);
+};
+</script>
+{% endblock %}

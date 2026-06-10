@@ -1,0 +1,259 @@
+{% extends "monitor/base.html" %}
+{% load monitor_tags %}
+{% block title %}Dashboard — eTraffic{% endblock %}
+{% block page_title %}Security Dashboard{% endblock %}
+
+{% block content %}
+
+<!-- Time range -->
+<div style="display:flex;justify-content:flex-end;margin-bottom:18px;gap:8px;">
+  {% for h in "1,6,24,48,168"|split:"," %}
+  <a href="?hours={{ h }}" class="btn {% if hours|stringformat:'s' == h %}btn-primary{% else %}btn-ghost{% endif %}">
+    {% if h == "1" %}1h{% elif h == "6" %}6h{% elif h == "24" %}24h{% elif h == "48" %}48h{% else %}7d{% endif %}
+  </a>
+  {% endfor %}
+</div>
+
+<!-- Stat cards row 1 -->
+<div class="stat-grid">
+  <div class="stat-card blue">
+    <span class="stat-label">Total Logs</span>
+    <span class="stat-value" id="stat-total-logs">{{ total_logs }}</span>
+    <span class="stat-sub">Last {{ hours }}h</span>
+  </div>
+  <div class="stat-card red">
+    <span class="stat-label">Traffic Alerts</span>
+    <span class="stat-value" id="stat-alerts">{{ alerts_count }}</span>
+    <span class="stat-sub">Requires attention</span>
+  </div>
+  <div class="stat-card orange">
+    <span class="stat-label">HTTP Detected</span>
+    <span class="stat-value" id="stat-http">{{ http_detected }}</span>
+    <span class="stat-sub">Unencrypted</span>
+  </div>
+  <div class="stat-card yellow">
+    <span class="stat-label">Weak TLS</span>
+    <span class="stat-value" id="stat-weak-tls">{{ weak_tls }}</span>
+    <span class="stat-sub">TLS 1.0 / 1.1</span>
+  </div>
+  <div class="stat-card purple">
+    <span class="stat-label">Security Events</span>
+    <span class="stat-value" id="stat-open-events">{{ open_events }}</span>
+    <span class="stat-sub">Unacknowledged</span>
+  </div>
+  <div class="stat-card red">
+    <span class="stat-label">Hosts Down</span>
+    <span class="stat-value" id="stat-hosts-down">{{ hosts_down }}</span>
+    <span class="stat-sub">Unreachable</span>
+  </div>
+  <div class="stat-card orange">
+    <span class="stat-label">Certs Expiring</span>
+    <span class="stat-value">{{ certs_expiring }}</span>
+    <span class="stat-sub">Within 30 days</span>
+  </div>
+  <div class="stat-card green">
+    <span class="stat-label">Active Servers</span>
+    <span class="stat-value">{{ servers_active }}</span>
+    <span class="stat-sub">Monitored nodes</span>
+  </div>
+</div>
+
+<!-- Charts row -->
+<div class="grid-2">
+  <div class="panel">
+    <div class="panel-header"><span class="panel-title">TLS Distribution</span></div>
+    <div class="panel-body"><div class="chart-wrap"><canvas id="tlsChart"></canvas></div></div>
+  </div>
+  <div class="panel">
+    <div class="panel-header"><span class="panel-title">Protocol Distribution</span></div>
+    <div class="panel-body"><div class="chart-wrap"><canvas id="protoChart"></canvas></div></div>
+  </div>
+</div>
+
+<!-- Live feed + top domains -->
+<div class="grid-2">
+
+  <!-- Live event feed -->
+  <div class="panel">
+    <div class="panel-header">
+      <span class="panel-title">⚡ Live Security Events</span>
+      <a href="{% url 'events' %}" class="btn btn-ghost" style="font-size:11px;padding:4px 10px;">View all</a>
+    </div>
+    <div class="live-feed" id="liveFeed">
+      {% for ev in recent_events %}
+      <div class="feed-item">
+        {% if ev.severity == "critical" or ev.severity == "high" %}
+          <span class="feed-sev" style="color:var(--red);">{{ ev.severity|upper }}</span>
+        {% elif ev.severity == "medium" %}
+          <span class="feed-sev" style="color:var(--orange);">{{ ev.severity|upper }}</span>
+        {% elif ev.severity == "low" %}
+          <span class="feed-sev" style="color:var(--yellow);">{{ ev.severity|upper }}</span>
+        {% else %}
+          <span class="feed-sev" style="color:var(--accent);">{{ ev.severity|upper }}</span>
+        {% endif %}
+        <span class="feed-title">{{ ev.title|truncatechars:60 }}</span>
+        <span class="feed-src">{{ ev.source|truncatechars:20 }}</span>
+        <span class="feed-time">{{ ev.timestamp|date:"H:i:s" }}</span>
+      </div>
+      {% empty %}
+      <div class="empty-state" style="padding:24px;"><p>No events yet</p></div>
+      {% endfor %}
+    </div>
+  </div>
+
+  <!-- Top domains -->
+  <div class="panel">
+    <div class="panel-header">
+      <span class="panel-title">Top Domains</span>
+      <a href="{% url 'logs' %}" class="btn btn-ghost" style="font-size:11px;padding:4px 10px;">View all</a>
+    </div>
+    <div class="panel-body">
+      {% if top_domains %}
+      {% with max_c=top_domains.0.c %}
+      <div class="domain-bar">
+        {% for d in top_domains %}
+        <div class="domain-row">
+          <span class="domain-name" title="{{ d.domain }}">{{ d.domain }}</span>
+          <div class="domain-track"><div class="domain-fill" style="width:{% widthratio d.c max_c 100 %}%"></div></div>
+          <span class="domain-count">{{ d.c }}</span>
+        </div>
+        {% endfor %}
+      </div>
+      {% endwith %}
+      {% else %}
+      <div class="empty-state"><p>No data yet</p></div>
+      {% endif %}
+    </div>
+  </div>
+</div>
+
+<!-- Ping monitors + SSL certs -->
+<div class="grid-2">
+  <div class="panel">
+    <div class="panel-header">
+      <span class="panel-title">◉ Host Status</span>
+      <a href="{% url 'ping_monitor' %}" class="btn btn-ghost" style="font-size:11px;padding:4px 10px;">Manage</a>
+    </div>
+    <div class="table-wrap">
+      {% if ping_monitors %}
+      <table>
+        <thead><tr><th></th><th>Host</th><th>Port</th><th>Response</th><th>Uptime</th></tr></thead>
+        <tbody>
+          {% for m in ping_monitors %}
+          <tr>
+            <td><span class="status-dot {% if m.status == 'up' %}online{% elif m.status == 'down' %}offline{% else %}unknown{% endif %}"
+                      id="ping-{{ m.target }}-{{ m.port }}"></span></td>
+            <td style="font-family:monospace;font-size:12px;">{{ m.label|default:m.target }}</td>
+            <td style="font-size:12px;color:var(--text-muted);">{{ m.port }}</td>
+            <td style="font-size:12px;">{% if m.response_ms %}{{ m.response_ms }}ms{% else %}—{% endif %}</td>
+            <td>
+              <div style="display:flex;align-items:center;gap:8px;">
+                <div class="ping-bar-wrap" style="width:80px;">
+                  <div class="ping-bar-fill {% if m.status == 'down' %}down{% endif %}" style="width:{{ m.uptime_pct }}%;"></div>
+                </div>
+                <span style="font-size:11px;color:var(--text-muted);">{{ m.uptime_pct }}%</span>
+              </div>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      {% else %}
+      <div class="empty-state" style="padding:24px;"><p>No hosts monitored. <a href="{% url 'ping_monitor' %}">Add one</a></p></div>
+      {% endif %}
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-header">
+      <span class="panel-title">🔒 SSL Certificates</span>
+      <a href="{% url 'ssl_monitor' %}" class="btn btn-ghost" style="font-size:11px;padding:4px 10px;">Manage</a>
+    </div>
+    <div class="table-wrap">
+      {% if ssl_monitors %}
+      <table>
+        <thead><tr><th>Domain</th><th>Days Left</th><th>TLS</th><th>Status</th></tr></thead>
+        <tbody>
+          {% for m in ssl_monitors %}
+          <tr>
+            <td style="font-family:monospace;font-size:12px;">{{ m.domain }}</td>
+            <td>
+              {% if m.days_left is not None %}
+                {% if m.days_left <= 0 %}
+                  <span style="color:var(--red);font-weight:700;">EXPIRED</span>
+                {% elif m.days_left <= 30 %}
+                  <span style="color:var(--orange);font-weight:700;">{{ m.days_left }}d</span>
+                {% else %}
+                  <span style="color:var(--green);">{{ m.days_left }}d</span>
+                {% endif %}
+              {% else %}—{% endif %}
+            </td>
+            <td style="font-size:12px;">{{ m.tls_version|default:"—" }}</td>
+            <td>
+              {% if m.is_valid %}<span class="pill pill-green">Valid</span>
+              {% else %}<span class="pill pill-red">Invalid</span>{% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      {% else %}
+      <div class="empty-state" style="padding:24px;"><p>No certs monitored. <a href="{% url 'ssl_monitor' %}">Add one</a></p></div>
+      {% endif %}
+    </div>
+  </div>
+</div>
+
+<!-- Alerts by server -->
+{% if alerts_by_server %}
+<div class="panel">
+  <div class="panel-header"><span class="panel-title">Alerts by Server</span></div>
+  <div class="panel-body"><div class="chart-wrap" style="height:180px;"><canvas id="serverChart"></canvas></div></div>
+</div>
+{% endif %}
+
+{% endblock %}
+
+{% block extra_js %}
+<script>
+const COLORS = ['#58a6ff','#3fb950','#f85149','#d29922','#bc8cff','#e3b341','#79c0ff','#56d364'];
+
+new Chart(document.getElementById('tlsChart'), {
+  type:'doughnut',
+  data:{ labels:{{ tls_dist|safe }}.map(d=>d.tls_version), datasets:[{data:{{ tls_dist|safe }}.map(d=>d.c),backgroundColor:COLORS,borderWidth:0}] },
+  options:{ plugins:{legend:{labels:{color:'#8b949e',font:{size:12}}}}, cutout:'65%' }
+});
+new Chart(document.getElementById('protoChart'), {
+  type:'doughnut',
+  data:{ labels:{{ protocol_dist|safe }}.map(d=>d.protocol), datasets:[{data:{{ protocol_dist|safe }}.map(d=>d.c),backgroundColor:COLORS,borderWidth:0}] },
+  options:{ plugins:{legend:{labels:{color:'#8b949e',font:{size:12}}}}, cutout:'65%' }
+});
+{% if alerts_by_server %}
+new Chart(document.getElementById('serverChart'), {
+  type:'bar',
+  data:{ labels:{{ alerts_by_server|safe }}.map(d=>d.server__name), datasets:[{label:'Alerts',data:{{ alerts_by_server|safe }}.map(d=>d.c),backgroundColor:'#f85149',borderRadius:4}] },
+  options:{ indexAxis:'y', plugins:{legend:{display:false}}, scales:{ x:{ticks:{color:'#8b949e'},grid:{color:'#21262d'}}, y:{ticks:{color:'#8b949e'},grid:{display:false}} } }
+});
+{% endif %}
+
+// Prepend new live events to feed
+window.onDashMessage = function(msg) {
+  if (msg.event !== 'new_event') return;
+  const feed = document.getElementById('liveFeed');
+  if (!feed) return;
+  const colors = {critical:'var(--red)',high:'var(--red)',medium:'var(--orange)',low:'var(--yellow)',info:'var(--accent)'};
+  const color  = colors[msg.severity]||'var(--accent)';
+  const div    = document.createElement('div');
+  div.className = 'feed-item';
+  div.innerHTML = `
+    <span class="feed-sev" style="color:${color};">${msg.severity.toUpperCase()}</span>
+    <span class="feed-title">${msg.title.substring(0,60)}</span>
+    <span class="feed-src">${(msg.source||'').substring(0,20)}</span>
+    <span class="feed-time">${new Date(msg.timestamp).toLocaleTimeString()}</span>
+  `;
+  feed.prepend(div);
+  // Keep max 20 items
+  while (feed.children.length > 20) feed.removeChild(feed.lastChild);
+};
+</script>
+{% endblock %}

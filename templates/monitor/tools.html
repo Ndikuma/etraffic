@@ -1,0 +1,349 @@
+{% extends "monitor/base.html" %}
+{% block title %}Inspector — eTraffic{% endblock %}
+{% block page_title %}Security Inspector{% endblock %}
+
+{% block content %}
+<div class="grid-2" style="align-items:start;">
+
+  <!-- ── Domain Inspector ─────────────────────────────────────────────── -->
+  <div>
+    <div class="panel" style="margin-bottom:20px;">
+      <div class="panel-header">
+        <span class="panel-title">⬡ Domain Security Inspector</span>
+        <span class="tool-badge">WebSocket · Live</span>
+      </div>
+      <div class="panel-body">
+        <p style="font-size:12px;color:var(--text-muted);margin-bottom:14px;">
+          Enter any domain to resolve its IP, scan open ports, inspect TLS certificate, check HTTP security headers, and get a security score.
+        </p>
+        <div style="display:flex;gap:8px;">
+          <input id="domainInput" type="text" class="tool-input" placeholder="e.g. github.com or 192.168.1.1" autocomplete="off" />
+          <button id="inspectBtn" class="btn btn-primary" onclick="startInspect()">Inspect</button>
+        </div>
+        <div id="wsStatus" class="ws-status" style="display:none;"></div>
+      </div>
+    </div>
+
+    <!-- Results panels, hidden until data arrives -->
+    <div id="dnsPanel" class="result-panel" style="display:none;">
+      <div class="result-title">DNS Resolution</div>
+      <div id="dnsBody"></div>
+    </div>
+
+    <div id="portsPanel" class="result-panel" style="display:none;">
+      <div class="result-title">Open Ports</div>
+      <div id="portsBody"></div>
+    </div>
+
+    <div id="tlsPanel" class="result-panel" style="display:none;">
+      <div class="result-title">TLS Certificate</div>
+      <div id="tlsBody"></div>
+    </div>
+
+    <div id="headersPanel" class="result-panel" style="display:none;">
+      <div class="result-title">HTTP Security Headers</div>
+      <div id="headersBody"></div>
+    </div>
+
+    <div id="scorePanel" class="result-panel" style="display:none;">
+      <div class="result-title">Security Score</div>
+      <div id="scoreBody"></div>
+    </div>
+  </div>
+
+  <!-- ── Server / URL Probe ────────────────────────────────────────────── -->
+  <div>
+    <div class="panel" style="margin-bottom:20px;">
+      <div class="panel-header">
+        <span class="panel-title">⬡ Server Traffic Probe</span>
+        <span class="tool-badge">HTTP · Logs to DB</span>
+      </div>
+      <div class="panel-body">
+        <p style="font-size:12px;color:var(--text-muted);margin-bottom:14px;">
+          Probe any URL to capture its TLS version, response headers, redirect chain, and status code. Result is saved as a traffic log.
+        </p>
+        <div style="display:flex;gap:8px;">
+          <input id="probeInput" type="text" class="tool-input" placeholder="e.g. https://example.com" autocomplete="off" />
+          <button class="btn btn-primary" onclick="startProbe()">Probe</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="probeResult" style="display:none;">
+      <div class="result-panel">
+        <div class="result-title">Probe Result</div>
+        <div id="probeBody"></div>
+      </div>
+
+      <div class="result-panel" style="margin-top:12px;">
+        <div class="result-title">Response Headers</div>
+        <div id="probeHeaders"></div>
+      </div>
+    </div>
+
+    <!-- Quick-probe registered servers -->
+    {% if servers %}
+    <div class="panel" style="margin-top:20px;">
+      <div class="panel-header"><span class="panel-title">Quick Probe — Registered Servers</span></div>
+      <div class="panel-body" style="display:flex;flex-direction:column;gap:8px;">
+        {% for s in servers %}
+        <div style="display:flex;align-items:center;justify-content:space-between;padding:8px 0;border-bottom:1px solid var(--border);">
+          <div>
+            <div style="font-size:13px;font-weight:500;">{{ s.name }}</div>
+            <div style="font-size:11px;color:var(--text-muted);font-family:monospace;">{{ s.ip_address }}</div>
+          </div>
+          <div style="display:flex;gap:6px;">
+            <button class="btn btn-ghost" style="font-size:11px;padding:4px 10px;"
+              onclick="quickProbe('https://{{ s.hostname }}')">HTTPS</button>
+            <button class="btn btn-ghost" style="font-size:11px;padding:4px 10px;color:var(--red);border-color:var(--red);"
+              onclick="quickProbe('http://{{ s.hostname }}')">HTTP</button>
+            <button class="btn btn-ghost" style="font-size:11px;padding:4px 10px;"
+              onclick="document.getElementById('domainInput').value='{{ s.hostname }}';startInspect()">Inspect</button>
+          </div>
+        </div>
+        {% endfor %}
+      </div>
+    </div>
+    {% endif %}
+  </div>
+
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script>
+const CSRF = '{{ csrf_token }}';
+let ws = null;
+
+// ── WebSocket Domain Inspector ────────────────────────────────────────────────
+function startInspect() {
+  const domain = document.getElementById('domainInput').value.trim();
+  if (!domain) return;
+
+  // Reset panels
+  ['dns','ports','tls','headers','score'].forEach(id => {
+    document.getElementById(id + 'Panel').style.display = 'none';
+    document.getElementById(id + 'Body').innerHTML = '';
+  });
+
+  setWsStatus('Connecting…', 'info');
+
+  if (ws) ws.close();
+
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  ws = new WebSocket(`${proto}://${location.host}/ws/inspect/`);
+
+  ws.onopen = () => {
+    setWsStatus('Connected — scanning ' + domain, 'ok');
+    ws.send(JSON.stringify({ domain }));
+    document.getElementById('inspectBtn').disabled = true;
+    document.getElementById('inspectBtn').textContent = 'Scanning…';
+  };
+
+  ws.onmessage = (e) => {
+    const msg = JSON.parse(e.data);
+    handleWsMessage(msg);
+  };
+
+  ws.onerror = () => setWsStatus('WebSocket error', 'error');
+
+  ws.onclose = () => {
+    document.getElementById('inspectBtn').disabled = false;
+    document.getElementById('inspectBtn').textContent = 'Inspect';
+  };
+}
+
+function handleWsMessage(msg) {
+  switch (msg.event) {
+    case 'status':
+      setWsStatus(msg.message, 'info');
+      break;
+
+    case 'dns':
+      show('dnsPanel');
+      document.getElementById('dnsBody').innerHTML =
+        `<div class="kv-row"><span class="kv-key">Domain</span><span class="kv-val mono">${msg.domain}</span></div>` +
+        msg.ips.map(ip =>
+          `<div class="kv-row"><span class="kv-key">IP</span><span class="kv-val mono">${ip}</span></div>`
+        ).join('');
+      break;
+
+    case 'rdns':
+      if (msg.hostname) {
+        document.getElementById('dnsBody').innerHTML +=
+          `<div class="kv-row"><span class="kv-key">Reverse DNS</span><span class="kv-val mono">${msg.hostname}</span></div>`;
+      }
+      break;
+
+    case 'ports':
+      show('portsPanel');
+      if (msg.open.length === 0) {
+        document.getElementById('portsBody').innerHTML = '<span style="color:var(--green);font-size:12px;">No common risky ports open</span>';
+      } else {
+        document.getElementById('portsBody').innerHTML = msg.open.map(p =>
+          `<div class="kv-row">
+            <span class="kv-key mono">${p.port}</span>
+            <span class="kv-val">${p.service}
+              <span class="pill pill-${p.risk === 'high' ? 'red' : p.risk === 'medium' ? 'orange' : 'gray'}" style="margin-left:6px;">${p.risk}</span>
+            </span>
+          </div>`
+        ).join('');
+      }
+      break;
+
+    case 'tls':
+      show('tlsPanel');
+      if (!msg.valid) {
+        document.getElementById('tlsBody').innerHTML =
+          `<div style="color:var(--red);font-size:12px;">⚠ ${msg.error || 'TLS not available'}</div>`;
+      } else {
+        const daysColor = msg.expired ? 'var(--red)' : msg.expiring_soon ? 'var(--orange)' : 'var(--green)';
+        document.getElementById('tlsBody').innerHTML = `
+          <div class="kv-row"><span class="kv-key">Version</span><span class="kv-val mono">${msg.version}</span></div>
+          <div class="kv-row"><span class="kv-key">Cipher</span><span class="kv-val mono" style="font-size:11px;">${msg.cipher || '—'}</span></div>
+          <div class="kv-row"><span class="kv-key">Subject CN</span><span class="kv-val mono">${msg.subject_cn || '—'}</span></div>
+          <div class="kv-row"><span class="kv-key">Issuer</span><span class="kv-val">${msg.issuer_o || '—'}</span></div>
+          <div class="kv-row"><span class="kv-key">Expires</span><span class="kv-val" style="color:${daysColor};">${msg.not_after} (${msg.days_left}d left)</span></div>
+          ${msg.san && msg.san.length ? `<div class="kv-row"><span class="kv-key">SANs</span><span class="kv-val mono" style="font-size:11px;">${msg.san.join(', ')}</span></div>` : ''}
+        `;
+      }
+      break;
+
+    case 'headers':
+      show('headersPanel');
+      let html = '';
+      if (msg.https_redirect !== undefined) {
+        html += `<div class="kv-row"><span class="kv-key">HTTPS Redirect</span><span class="kv-val">${msg.https_redirect ? '<span class="pill pill-green">Yes</span>' : '<span class="pill pill-red">No</span>'}</span></div>`;
+      }
+      if (msg.server) html += `<div class="kv-row"><span class="kv-key">Server</span><span class="kv-val mono">${msg.server}</span></div>`;
+      if (msg.x_powered_by) html += `<div class="kv-row"><span class="kv-key">X-Powered-By</span><span class="kv-val mono" style="color:var(--orange);">${msg.x_powered_by}</span></div>`;
+
+      if (msg.present && msg.present.length) {
+        html += '<div style="margin-top:8px;font-size:11px;color:var(--green);font-weight:600;">PRESENT</div>';
+        html += msg.present.map(h =>
+          `<div class="kv-row"><span class="kv-key mono" style="color:var(--green);">✓ ${h.header}</span><span class="kv-val mono" style="font-size:11px;color:var(--text-muted);">${h.value}</span></div>`
+        ).join('');
+      }
+      if (msg.missing && msg.missing.length) {
+        html += '<div style="margin-top:8px;font-size:11px;color:var(--red);font-weight:600;">MISSING</div>';
+        html += msg.missing.map(h =>
+          `<div class="kv-row"><span class="kv-key mono" style="color:var(--red);">✗ ${h}</span><span class="kv-val" style="color:var(--text-muted);font-size:11px;">not set</span></div>`
+        ).join('');
+      }
+      document.getElementById('headersBody').innerHTML = html;
+      break;
+
+    case 'score':
+      show('scorePanel');
+      const pct   = msg.score;
+      const color = pct >= 80 ? 'var(--green)' : pct >= 50 ? 'var(--orange)' : 'var(--red)';
+      const grade = pct >= 90 ? 'A' : pct >= 80 ? 'B' : pct >= 65 ? 'C' : pct >= 50 ? 'D' : 'F';
+      document.getElementById('scoreBody').innerHTML = `
+        <div style="display:flex;align-items:center;gap:20px;margin-bottom:14px;">
+          <div style="font-size:52px;font-weight:800;color:${color};line-height:1;">${grade}</div>
+          <div>
+            <div style="font-size:28px;font-weight:700;color:${color};">${pct}<span style="font-size:14px;color:var(--text-muted);">/100</span></div>
+            <div class="score-bar-track"><div class="score-bar-fill" style="width:${pct}%;background:${color};"></div></div>
+          </div>
+        </div>
+        ${msg.findings.map(f => `
+          <div class="finding finding-${f.severity}">
+            <span class="finding-sev">${f.severity.toUpperCase()}</span>
+            <span>${f.text}</span>
+          </div>`).join('')}
+      `;
+      break;
+
+    case 'done':
+      setWsStatus('Inspection complete', 'ok');
+      setTimeout(() => document.getElementById('wsStatus').style.display = 'none', 3000);
+      break;
+
+    case 'error':
+      setWsStatus(msg.message, 'error');
+      break;
+  }
+}
+
+function setWsStatus(msg, type) {
+  const el = document.getElementById('wsStatus');
+  el.style.display = 'block';
+  el.className = 'ws-status ws-' + type;
+  el.textContent = msg;
+}
+
+function show(id) {
+  document.getElementById(id).style.display = 'block';
+}
+
+// ── Server Probe ──────────────────────────────────────────────────────────────
+function quickProbe(url) {
+  document.getElementById('probeInput').value = url;
+  startProbe();
+}
+
+async function startProbe() {
+  const url = document.getElementById('probeInput').value.trim();
+  if (!url) return;
+
+  document.getElementById('probeResult').style.display = 'none';
+  document.getElementById('probeBody').innerHTML = '<span style="color:var(--text-muted);font-size:12px;">Probing…</span>';
+  document.getElementById('probeResult').style.display = 'block';
+
+  try {
+    const resp = await fetch('/probe/', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-CSRFToken': CSRF },
+      body: JSON.stringify({ url }),
+    });
+    const data = await resp.json();
+
+    if (data.error) {
+      document.getElementById('probeBody').innerHTML = `<span style="color:var(--red);">Error: ${data.error}</span>`;
+      return;
+    }
+
+    const statusColor = data.status_code < 300 ? 'var(--green)' : data.status_code < 400 ? 'var(--yellow)' : 'var(--red)';
+    let html = `
+      <div class="kv-row"><span class="kv-key">Status</span><span class="kv-val" style="color:${statusColor};font-weight:700;">${data.status_code}</span></div>
+      <div class="kv-row"><span class="kv-key">Final URL</span><span class="kv-val mono" style="font-size:11px;">${data.final_url}</span></div>
+      <div class="kv-row"><span class="kv-key">Elapsed</span><span class="kv-val">${data.elapsed_ms}ms</span></div>
+    `;
+
+    if (data.tls && !data.tls.error) {
+      const tlsColor = data.tls.version === 'TLSv1.3' ? 'var(--green)' : data.tls.version === 'TLSv1.2' ? 'var(--accent)' : 'var(--orange)';
+      html += `
+        <div class="kv-row"><span class="kv-key">TLS Version</span><span class="kv-val mono" style="color:${tlsColor};">${data.tls.version}</span></div>
+        <div class="kv-row"><span class="kv-key">Cipher</span><span class="kv-val mono" style="font-size:11px;">${data.tls.cipher || '—'}</span></div>
+        <div class="kv-row"><span class="kv-key">Cert Subject</span><span class="kv-val mono">${data.tls.subject || '—'}</span></div>
+        <div class="kv-row"><span class="kv-key">Issuer</span><span class="kv-val">${data.tls.issuer || '—'}</span></div>
+        <div class="kv-row"><span class="kv-key">Expires</span><span class="kv-val mono">${data.tls.expires || '—'}</span></div>
+      `;
+    } else if (data.tls && data.tls.error) {
+      html += `<div class="kv-row"><span class="kv-key">TLS</span><span class="kv-val" style="color:var(--red);">${data.tls.error}</span></div>`;
+    } else {
+      html += `<div class="kv-row"><span class="kv-key">TLS</span><span class="kv-val pill pill-red">None (HTTP)</span></div>`;
+    }
+
+    html += `<div style="margin-top:10px;font-size:11px;color:var(--green);">✓ Logged to traffic database</div>`;
+    document.getElementById('probeBody').innerHTML = html;
+
+    // Response headers
+    const INTERESTING = ['content-type','server','x-powered-by','strict-transport-security',
+      'content-security-policy','x-frame-options','x-content-type-options','cache-control','set-cookie'];
+    const hdrs = Object.entries(data.headers || {})
+      .filter(([k]) => INTERESTING.includes(k.toLowerCase()));
+    document.getElementById('probeHeaders').innerHTML = hdrs.length
+      ? hdrs.map(([k, v]) => `<div class="kv-row"><span class="kv-key mono">${k}</span><span class="kv-val mono" style="font-size:11px;">${v}</span></div>`).join('')
+      : '<span style="color:var(--text-muted);font-size:12px;">No notable headers</span>';
+
+  } catch (e) {
+    document.getElementById('probeBody').innerHTML = `<span style="color:var(--red);">Request failed: ${e}</span>`;
+  }
+}
+
+// Enter key support
+document.getElementById('domainInput').addEventListener('keydown', e => { if (e.key === 'Enter') startInspect(); });
+document.getElementById('probeInput').addEventListener('keydown',  e => { if (e.key === 'Enter') startProbe(); });
+</script>
+{% endblock %}

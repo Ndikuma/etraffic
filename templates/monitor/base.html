@@ -1,0 +1,103 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1.0"/>
+  <title>{% block title %}eTraffic Security Platform{% endblock %}</title>
+  <link rel="stylesheet" href="{% static 'css/main.css' %}"/>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+</head>
+<body>
+<div class="layout">
+
+  <aside class="sidebar">
+    <div class="sidebar-brand">
+      <span class="brand-icon">⬡</span>
+      <div>
+        <div class="brand-text">eTraffic</div>
+        <div class="brand-sub">Security Platform</div>
+      </div>
+    </div>
+
+    <div class="nav-section-label">Overview</div>
+    <nav class="sidebar-nav">
+      <a href="{% url 'dashboard' %}" class="nav-item {% if request.resolver_match.url_name == 'dashboard' %}active{% endif %}">
+        <span class="nav-icon">▦</span> Dashboard
+      </a>
+      <a href="{% url 'events' %}" class="nav-item {% if request.resolver_match.url_name == 'events' %}active{% endif %}">
+        <span class="nav-icon">⚡</span> Live Events
+        {% if unacked_events %}<span class="nav-badge">{{ unacked_events }}</span>{% endif %}
+      </a>
+    </nav>
+
+    <div class="nav-section-label">Traffic</div>
+    <nav class="sidebar-nav">
+      <a href="{% url 'logs' %}" class="nav-item {% if request.resolver_match.url_name == 'logs' %}active{% endif %}">
+        <span class="nav-icon">≡</span> Traffic Logs
+      </a>
+      <a href="{% url 'alerts' %}" class="nav-item {% if request.resolver_match.url_name == 'alerts' %}active{% endif %}">
+        <span class="nav-icon">⚠</span> Alerts
+      </a>
+      <a href="{% url 'servers' %}" class="nav-item {% if request.resolver_match.url_name == 'servers' or request.resolver_match.url_name == 'server_detail' %}active{% endif %}">
+        <span class="nav-icon">⬡</span> Servers
+      </a>
+    </nav>
+
+    <div class="nav-section-label">Monitoring</div>
+    <nav class="sidebar-nav">
+      <a href="{% url 'monitor' %}" class="nav-item {% if request.resolver_match.url_name == 'monitor' %}active{% endif %}">
+        <span class="nav-icon">⬡</span> Active Monitor
+      </a>
+      <a href="{% url 'ping_monitor' %}" class="nav-item {% if request.resolver_match.url_name == 'ping_monitor' %}active{% endif %}">
+        <span class="nav-icon">◉</span> Ping Monitor
+      </a>
+      <a href="{% url 'ssl_monitor' %}" class="nav-item {% if request.resolver_match.url_name == 'ssl_monitor' %}active{% endif %}">
+        <span class="nav-icon">🔒</span> SSL Certs
+      </a>
+    </nav>
+
+    <div class="nav-section-label">Tools</div>
+    <nav class="sidebar-nav">
+      <a href="{% url 'scanner' %}" class="nav-item {% if request.resolver_match.url_name == 'scanner' %}active{% endif %}">
+        <span class="nav-icon">⬡</span> Network Scanner
+      </a>
+      <a href="{% url 'tools' %}" class="nav-item {% if request.resolver_match.url_name == 'tools' %}active{% endif %}">
+        <span class="nav-icon">⚙</span> Inspector
+      </a>
+    </nav>
+
+    <div class="sidebar-footer">
+      <div class="user-info">
+        <span class="user-dot"></span>
+        {{ request.user.username }}
+      </div>
+      <a href="{% url 'logout' %}" class="logout-btn">Sign out</a>
+    </div>
+  </aside>
+
+  <div class="main">
+    <header class="topbar">
+      <div class="topbar-left">
+        <h1 class="page-title">{% block page_title %}{% endblock %}</h1>
+      </div>
+      <div class="topbar-right">
+        <span class="live-dot" id="wsDot"></span>
+        <span class="live-label" id="wsLabel">Connecting…</span>
+        <span class="topbar-time" id="clock"></span>
+      </div>
+    </header>
+
+    <!-- Global live event toast -->
+    <div id="toastContainer"></div>
+
+    <div class="content">
+      {% block content %}{% endblock %}
+    </div>
+  </div>
+</div>
+
+<script src="{% static 'js/main.js' %}"></script>
+{% block extra_js %}{% endblock %}
+</body>
+</html>

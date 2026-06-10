@@ -1,0 +1,173 @@
+{% extends "monitor/base.html" %}
+{% load monitor_tags %}
+{% block title %}{{ server.name }} — eTraffic{% endblock %}
+{% block page_title %}{{ server.name }}{% endblock %}
+
+{% block content %}
+
+<!-- Server meta -->
+<div class="panel" style="margin-bottom:20px;">
+  <div class="panel-body" style="display:flex;gap:32px;flex-wrap:wrap;align-items:center;">
+    <div>
+      <div style="font-size:11px;color:var(--text-muted);text-transform:uppercase;letter-spacing:.4px;">Hostname</div>
+      <div style="font-family:monospace;margin-top:3px;">{{ server.hostname }}</div>
+    </div>
+    <div>
+      <div style="font-size:11px;color:var(--text-muted);text-transform:uppercase;letter-spacing:.4px;">IP Address</div>
+      <div style="font-family:monospace;margin-top:3px;">{{ server.ip_address }}</div>
+    </div>
+    <div>
+      <div style="font-size:11px;color:var(--text-muted);text-transform:uppercase;letter-spacing:.4px;">Location</div>
+      <div style="margin-top:3px;">{{ server.location|default:"—" }}</div>
+    </div>
+    <div>
+      <div style="font-size:11px;color:var(--text-muted);text-transform:uppercase;letter-spacing:.4px;">Registered</div>
+      <div style="margin-top:3px;">{{ server.registered_at|date:"Y-m-d" }}</div>
+    </div>
+    <div>
+      <div style="font-size:11px;color:var(--text-muted);text-transform:uppercase;letter-spacing:.4px;">Status</div>
+      <div style="margin-top:3px;">
+        {% if server.is_active %}
+          <span class="pill pill-green">Active</span>
+        {% else %}
+          <span class="pill pill-red">Inactive</span>
+        {% endif %}
+      </div>
+    </div>
+    <div style="margin-left:auto;display:flex;gap:8px;">
+      {% for h in "1,6,24,168"|split:"," %}
+      <a href="?hours={{ h }}" class="btn {% if hours|stringformat:'s' == h %}btn-primary{% else %}btn-ghost{% endif %}">
+        {% if h == "1" %}1h{% elif h == "6" %}6h{% elif h == "24" %}24h{% else %}7d{% endif %}
+      </a>
+      {% endfor %}
+    </div>
+  </div>
+</div>
+
+<!-- Stat cards -->
+<div class="stat-grid" style="margin-bottom:20px;">
+  <div class="stat-card blue">
+    <span class="stat-label">Total Logs</span>
+    <span class="stat-value">{{ total }}</span>
+    <span class="stat-sub">Last {{ hours }}h</span>
+  </div>
+  <div class="stat-card red">
+    <span class="stat-label">Alerts</span>
+    <span class="stat-value">{{ alerts }}</span>
+  </div>
+  <div class="stat-card orange">
+    <span class="stat-label">HTTP Traffic</span>
+    <span class="stat-value">{{ http_count }}</span>
+  </div>
+  <div class="stat-card yellow">
+    <span class="stat-label">Weak TLS</span>
+    <span class="stat-value">{{ weak_tls_count }}</span>
+  </div>
+</div>
+
+<div class="grid-2">
+  <!-- Top domains -->
+  <div class="panel">
+    <div class="panel-header"><span class="panel-title">Top Domains</span></div>
+    <div class="panel-body">
+      {% if top_domains %}
+      {% with max_c=top_domains.0.c %}
+      <div class="domain-bar">
+        {% for d in top_domains %}
+        <div class="domain-row">
+          <span class="domain-name" title="{{ d.domain }}">{{ d.domain }}</span>
+          <div class="domain-track">
+            <div class="domain-fill" style="width:{% widthratio d.c max_c 100 %}%"></div>
+          </div>
+          <span class="domain-count">{{ d.c }}</span>
+        </div>
+        {% endfor %}
+      </div>
+      {% endwith %}
+      {% else %}
+      <div class="empty-state"><p>No data</p></div>
+      {% endif %}
+    </div>
+  </div>
+
+  <!-- Alert breakdown -->
+  <div class="panel">
+    <div class="panel-header"><span class="panel-title">Alert Breakdown</span></div>
+    <div class="panel-body">
+      {% if alert_breakdown %}
+      <div class="chart-wrap"><canvas id="alertChart"></canvas></div>
+      {% else %}
+      <div class="empty-state"><div class="empty-icon">✓</div><p>No alerts</p></div>
+      {% endif %}
+    </div>
+  </div>
+</div>
+
+<!-- Recent logs -->
+<div class="panel">
+  <div class="panel-header">
+    <span class="panel-title">Recent Logs</span>
+    <a href="{% url 'logs' %}?server={{ server.pk }}" class="btn btn-ghost" style="font-size:11px;padding:4px 10px;">View all</a>
+  </div>
+  <div class="table-wrap">
+    {% if recent_logs %}
+    <table>
+      <thead>
+        <tr><th>Timestamp</th><th>Domain</th><th>Protocol</th><th>TLS</th><th>Source IP</th><th>Alert</th></tr>
+      </thead>
+      <tbody>
+        {% for log in recent_logs %}
+        <tr>
+          <td style="white-space:nowrap;font-size:12px;color:var(--text-muted);font-family:monospace;">{{ log.timestamp|date:"Y-m-d H:i:s" }}</td>
+          <td style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="{{ log.domain }}">{{ log.domain }}</td>
+          <td>
+            {% if log.protocol == "HTTP" %}<span class="pill pill-red">HTTP</span>
+            {% elif log.protocol == "HTTPS" %}<span class="pill pill-green">HTTPS</span>
+            {% else %}<span class="pill pill-gray">{{ log.protocol }}</span>{% endif %}
+          </td>
+          <td>
+            {% if log.tls_version == "TLS1.3" %}<span class="pill pill-green">TLS 1.3</span>
+            {% elif log.tls_version == "TLS1.2" %}<span class="pill pill-blue">TLS 1.2</span>
+            {% elif log.tls_version|in_list:"TLS1.0,TLS1.1" %}<span class="pill pill-orange">{{ log.tls_version }}</span>
+            {% else %}<span class="pill pill-gray">{{ log.tls_version }}</span>{% endif %}
+          </td>
+          <td style="font-family:monospace;font-size:12px;">{{ log.source_ip|default:"—" }}</td>
+          <td>{% include "monitor/_alert_pill.html" with alert=log.alert label=log.get_alert_display %}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <div class="empty-state"><p>No logs in this period</p></div>
+    {% endif %}
+  </div>
+</div>
+
+{% endblock %}
+
+{% block extra_js %}
+{% if alert_breakdown %}
+<script>
+const alertData = {{ alert_breakdown|safe }};
+const ALERT_COLORS = {
+  'HTTP_DETECTED': '#f85149',
+  'WEAK_TLS': '#e3b341',
+  'UNKNOWN_DOMAIN': '#bc8cff',
+  'CERT_ANOMALY': '#f85149',
+  'INSECURE_API': '#d29922',
+};
+new Chart(document.getElementById('alertChart'), {
+  type: 'doughnut',
+  data: {
+    labels: alertData.map(d => d.alert),
+    datasets: [{
+      data: alertData.map(d => d.c),
+      backgroundColor: alertData.map(d => ALERT_COLORS[d.alert] || '#58a6ff'),
+      borderWidth: 0
+    }]
+  },
+  options: { plugins: { legend: { labels: { color: '#8b949e', font: { size: 12 } } } }, cutout: '60%' }
+});
+</script>
+{% endif %}
+{% endblock %}

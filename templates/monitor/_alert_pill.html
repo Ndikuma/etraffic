@@ -1,0 +1,15 @@
+{% if alert == "NONE" %}
+  <span class="pill pill-gray">Clean</span>
+{% elif alert == "HTTP_DETECTED" %}
+  <span class="pill pill-red">HTTP</span>
+{% elif alert == "WEAK_TLS" %}
+  <span class="pill pill-orange">Weak TLS</span>
+{% elif alert == "UNKNOWN_DOMAIN" %}
+  <span class="pill pill-purple">Suspicious</span>
+{% elif alert == "CERT_ANOMALY" %}
+  <span class="pill pill-red">Cert Anomaly</span>
+{% elif alert == "INSECURE_API" %}
+  <span class="pill pill-yellow">Insecure API</span>
+{% else %}
+  <span class="pill pill-gray">{{ label }}</span>
+{% endif %}

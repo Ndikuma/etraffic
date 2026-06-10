@@ -1,0 +1,412 @@
+{% extends "monitor/base.html" %}
+{% block title %}Active Monitor — eTraffic{% endblock %}
+{% block page_title %}Active Monitor{% endblock %}
+
+{% block content %}
+
+<!-- Add target form -->
+<div class="panel" style="margin-bottom:20px;">
+  <div class="panel-header">
+    <span class="panel-title">Add Target to Monitor</span>
+    <span class="tool-badge">Direct Connection · WebSocket · Live</span>
+  </div>
+  <div class="panel-body">
+    <p style="font-size:12px;color:var(--text-muted);margin-bottom:14px;">
+      eTraffic connects directly to the target every N seconds — HTTP status, TLS cert, response time, security headers, redirects. All results stream live.
+    </p>
+    <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end;">
+      <div class="filter-group">
+        <label>URL or Domain</label>
+        <input type="text" id="addUrl" class="tool-input" placeholder="https://example.com or ejob.fun" style="min-width:280px;"/>
+      </div>
+      <div class="filter-group">
+        <label>Label</label>
+        <input type="text" id="addLabel" class="tool-input" placeholder="Optional name" style="min-width:160px;"/>
+      </div>
+      <div class="filter-group">
+        <label>Interval</label>
+        <select id="addInterval" class="tool-input">
+          <option value="10">Every 10s</option>
+          <option value="30">Every 30s</option>
+          <option value="60" selected>Every 1 min</option>
+          <option value="300">Every 5 min</option>
+        </select>
+      </div>
+      <button class="btn btn-primary" id="addBtn" onclick="addTarget()">Add &amp; Monitor</button>
+    </div>
+    <div id="addStatus" class="ws-status" style="display:none;margin-top:10px;"></div>
+  </div>
+</div>
+
+<!-- Cards container -->
+<div id="targetGrid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(500px,1fr));gap:16px;">
+  {% for t in targets %}
+  {% include "monitor/_target_card.html" with t=t %}
+  {% empty %}
+  <div id="emptyMsg" class="empty-state" style="grid-column:1/-1;">
+    <div class="empty-icon">⬡</div>
+    <p>No targets yet. Add any domain or URL above.</p>
+  </div>
+  {% endfor %}
+</div>
+
+<!-- History modal -->
+<div id="histModal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.65);z-index:1000;align-items:center;justify-content:center;">
+  <div style="background:var(--bg2);border:1px solid var(--border);border-radius:10px;padding:24px;width:700px;max-width:95vw;">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;">
+      <span id="histTitle" style="font-weight:600;font-size:14px;"></span>
+      <button onclick="document.getElementById('histModal').style.display='none'" class="btn btn-ghost" style="padding:4px 10px;">✕</button>
+    </div>
+    <div class="chart-wrap" style="height:200px;"><canvas id="histChart"></canvas></div>
+    <div id="histTable" style="margin-top:16px;max-height:200px;overflow-y:auto;font-size:12px;"></div>
+  </div>
+</div>
+
+{% endblock %}
+
+{% block extra_js %}
+<script>
+const CSRF  = '{{ csrf_token }}';
+const WS    = location.protocol === 'https:' ? 'wss' : 'ws';
+const socks = {};   // id -> WebSocket
+const sparks= {};   // id -> {chart, data:[]}
+
+// ── Add target ────────────────────────────────────────────────────────────────
+async function addTarget() {
+  let url   = document.getElementById('addUrl').value.trim();
+  const lbl = document.getElementById('addLabel').value.trim();
+  const ivl = parseInt(document.getElementById('addInterval').value);
+  if (!url) { setStatus('Enter a URL or domain', 'error'); return; }
+
+  const btn = document.getElementById('addBtn');
+  btn.disabled = true;
+  setStatus('Saving…', 'info');
+
+  try {
+    const r = await fetch('/monitor/add/', {
+      method: 'POST',
+      headers: {'Content-Type':'application/json','X-CSRFToken':CSRF},
+      body: JSON.stringify({url, label: lbl, interval: ivl})
+    });
+    const d = await r.json();
+    if (!d.ok) { setStatus(d.error || 'Server error', 'error'); btn.disabled=false; return; }
+
+    setStatus('Added — connecting…', 'ok');
+    document.getElementById('addUrl').value   = '';
+    document.getElementById('addLabel').value = '';
+
+    // Remove empty message
+    const em = document.getElementById('emptyMsg');
+    if (em) em.remove();
+
+    // Build card HTML and inject
+    buildCard(d.id, d.url, d.label || d.url, d.interval);
+
+    // Start monitoring after a short tick so DOM is ready
+    setTimeout(() => startMonitor(d.id), 100);
+
+  } catch(e) {
+    setStatus('Request failed: ' + e, 'error');
+  }
+  btn.disabled = false;
+}
+
+function setStatus(msg, type) {
+  const el = document.getElementById('addStatus');
+  el.style.display = 'block';
+  el.className = 'ws-status ws-' + type;
+  el.textContent = msg;
+}
+
+// ── Build card DOM ────────────────────────────────────────────────────────────
+function buildCard(id, url, label, interval) {
+  const grid = document.getElementById('targetGrid');
+  const div  = document.createElement('div');
+  div.className = 'target-card';
+  div.id = 'card-' + id;
+  div.innerHTML = cardHTML(id, url, label, interval);
+  grid.prepend(div);
+}
+
+function cardHTML(id, url, label, interval) {
+  return `
+    <div class="target-card-header">
+      <div>
+        <div class="target-label">${escHtml(label)}</div>
+        <div class="target-url">${escHtml(url)}</div>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <span class="status-dot unknown" id="dot-${id}"></span>
+        <span id="stxt-${id}" style="font-size:11px;color:var(--text-muted);">Connecting…</span>
+      </div>
+    </div>
+    <div class="target-metrics">
+      <div class="metric"><span class="metric-label">HTTP</span><span class="metric-val" id="m-status-${id}">—</span></div>
+      <div class="metric"><span class="metric-label">Response</span><span class="metric-val" id="m-ms-${id}">—</span></div>
+      <div class="metric"><span class="metric-label">TLS</span><span class="metric-val" id="m-tls-${id}">—</span></div>
+      <div class="metric"><span class="metric-label">Cert</span><span class="metric-val" id="m-cert-${id}">—</span></div>
+      <div class="metric"><span class="metric-label">Checked</span><span class="metric-val" id="m-time-${id}">—</span></div>
+    </div>
+    <div style="padding:4px 16px 6px;">
+      <canvas id="spark-${id}" height="36" style="width:100%;display:block;"></canvas>
+    </div>
+    <div class="check-log" id="log-${id}">
+      <div class="check-row-wait">Waiting for first check…</div>
+    </div>
+    <div class="target-footer">
+      <button id="btn-${id}" class="btn btn-primary" style="font-size:11px;padding:5px 12px;"
+        onclick="toggleMonitor(${id})">⏹ Stop</button>
+      <button class="btn btn-ghost" style="font-size:11px;padding:5px 12px;"
+        onclick="showHistory(${id}, '${escJs(label)}')">History</button>
+      <button class="btn btn-ghost" style="font-size:11px;padding:5px 12px;color:var(--red);border-color:var(--red);"
+        onclick="removeTarget(${id})">Remove</button>
+    </div>
+  `;
+}
+
+function escHtml(s) { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+function escJs(s)   { return String(s).replace(/'/g,"\\'"); }
+
+// ── WebSocket monitor ─────────────────────────────────────────────────────────
+function toggleMonitor(id) {
+  if (socks[id] && socks[id].readyState <= 1) stopMonitor(id);
+  else startMonitor(id);
+}
+
+function startMonitor(id) {
+  if (socks[id]) { try { socks[id].close(); } catch(e){} }
+
+  const ws = new WebSocket(`${WS}://${location.host}/ws/monitor/`);
+  socks[id] = ws;
+
+  ws.onopen = () => {
+    ws.send(JSON.stringify({action: 'start', target_id: id}));
+    setBtn(id, true);
+    setStat(id, 'stxt', 'Monitoring…', 'var(--green)');
+  };
+
+  ws.onmessage = (e) => {
+    const msg = JSON.parse(e.data);
+    if      (msg.event === 'check_result') onResult(id, msg);
+    else if (msg.event === 'error')        onError(id, msg.message);
+    else if (msg.event === 'stopped')      setBtn(id, false);
+  };
+
+  ws.onerror = () => onError(id, 'WebSocket error');
+  ws.onclose = () => { setBtn(id, false); delete socks[id]; };
+}
+
+function stopMonitor(id) {
+  const ws = socks[id];
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({action: 'stop'}));
+    ws.close();
+  }
+  setBtn(id, false);
+  setStat(id, 'stxt', 'Stopped', 'var(--text-muted)');
+}
+
+function onError(id, msg) {
+  setStat(id, 'stxt', 'Error: ' + msg, 'var(--red)');
+  setBtn(id, false);
+}
+
+// ── Render check result ───────────────────────────────────────────────────────
+function onResult(id, r) {
+  const up    = r.is_up;
+  const color = up ? 'var(--green)' : 'var(--red)';
+  const ts    = new Date(r.timestamp).toLocaleTimeString();
+
+  // Dot + status text
+  const dot = document.getElementById('dot-' + id);
+  if (dot) dot.className = 'status-dot ' + (up ? 'online' : 'offline');
+  setStat(id, 'stxt', up ? 'Up' : 'DOWN', color);
+
+  // Metrics
+  const sc = r.status_code;
+  const scColor = !sc ? 'var(--red)' : sc < 300 ? 'var(--green)' : sc < 400 ? 'var(--yellow)' : 'var(--red)';
+  setStat(id, 'm-status', sc || (up ? 'OK' : 'ERR'), scColor);
+
+  const ms = r.response_ms;
+  const msColor = !ms ? 'var(--text-muted)' : ms < 300 ? 'var(--green)' : ms < 1000 ? 'var(--yellow)' : 'var(--red)';
+  setStat(id, 'm-ms', ms ? ms + 'ms' : '—', msColor);
+
+  const tlsColor = !r.tls_version ? 'var(--text-muted)'
+    : r.tls_version === 'TLSv1.3' ? 'var(--green)'
+    : r.tls_version === 'TLSv1.2' ? 'var(--accent)' : 'var(--orange)';
+  setStat(id, 'm-tls', r.tls_version || (up ? 'HTTP' : '—'), tlsColor);
+
+  const dl = r.tls_days_left;
+  const certColor = dl === null || dl === undefined ? 'var(--text-muted)'
+    : dl < 0 ? 'var(--red)' : dl <= 30 ? 'var(--orange)' : 'var(--green)';
+  setStat(id, 'm-cert', dl !== null && dl !== undefined ? dl + 'd' : '—', certColor);
+  setStat(id, 'm-time', ts, 'var(--text-muted)');
+
+  // Sparkline
+  updateSpark(id, ms || 0, up);
+
+  // Log row
+  const log = document.getElementById('log-' + id);
+  if (!log) return;
+  // Remove wait message
+  const wait = log.querySelector('.check-row-wait');
+  if (wait) wait.remove();
+
+  let detail = '';
+  if (r.tls_version)  detail += ` ${r.tls_version}`;
+  if (dl !== null && dl !== undefined) detail += ` · cert ${dl}d`;
+  if (r.cert_cn)      detail += ` · ${r.cert_cn}`;
+  if (r.cert_issuer)  detail += ` (${r.cert_issuer})`;
+  if (r.redirect_url && r.redirect_url !== r.url) detail += ` → ${r.redirect_url}`;
+  if (r.server_header) detail += ` · ${r.server_header}`;
+  if (r.error)        detail += ` ⚠ ${r.error}`;
+
+  // Missing security headers
+  const snap = r.headers_snap || {};
+  const missing = Object.entries(snap).filter(([,v])=>!v).map(([k])=>k.replace(/^(x-|strict-)/,'').replace(/-/g,' '));
+  if (missing.length) detail += ` · ✗ ${missing.slice(0,3).join(', ')}`;
+
+  const row = document.createElement('div');
+  row.className = 'check-row';
+  row.style.borderLeftColor = color;
+  row.innerHTML = `
+    <span class="check-time">${ts}</span>
+    <span class="check-status" style="color:${scColor};">${sc || (up?'—':'DOWN')}</span>
+    <span class="check-ms" style="color:${msColor};">${ms ? ms+'ms' : '—'}</span>
+    <span class="check-detail">${escHtml(detail.trim())}</span>
+  `;
+  log.prepend(row);
+  while (log.children.length > 40) log.removeChild(log.lastChild);
+}
+
+function setStat(id, key, val, color) {
+  const el = document.getElementById(key + (key.startsWith('m-') ? '-'+id : '-'+id));
+  if (!el) return;
+  el.textContent = val;
+  if (color) el.style.color = color;
+}
+
+function setBtn(id, running) {
+  const btn = document.getElementById('btn-' + id);
+  if (!btn) return;
+  btn.textContent = running ? '⏹ Stop' : '▶ Start';
+  btn.className   = running ? 'btn btn-ghost' : 'btn btn-primary';
+  btn.style.cssText = 'font-size:11px;padding:5px 12px;';
+}
+
+// ── Sparkline ─────────────────────────────────────────────────────────────────
+function updateSpark(id, ms, up) {
+  const canvas = document.getElementById('spark-' + id);
+  if (!canvas) return;
+  if (!sparks[id]) {
+    sparks[id] = { data: [], chart: new Chart(canvas, {
+      type: 'line',
+      data: { labels: [], datasets: [{ data: [], borderWidth: 1.5, pointRadius: 0, tension: .3, fill: true }] },
+      options: { animation: false, plugins: { legend: { display: false } },
+                 scales: { x: { display: false }, y: { display: false, min: 0 } } }
+    })};
+  }
+  const s = sparks[id];
+  s.data.push(ms);
+  if (s.data.length > 50) s.data.shift();
+  const c = up ? '#3fb950' : '#f85149';
+  s.chart.data.labels = s.data.map((_,i)=>i);
+  s.chart.data.datasets[0].data = s.data;
+  s.chart.data.datasets[0].borderColor = c;
+  s.chart.data.datasets[0].backgroundColor = up ? 'rgba(63,185,80,.08)' : 'rgba(248,81,73,.08)';
+  s.chart.update('none');
+}
+
+// ── Remove ────────────────────────────────────────────────────────────────────
+async function removeTarget(id) {
+  stopMonitor(id);
+  await fetch(`/monitor/${id}/delete/`, { method:'POST', headers:{'X-CSRFToken':CSRF} });
+  const card = document.getElementById('card-' + id);
+  if (card) card.remove();
+}
+
+// ── History ───────────────────────────────────────────────────────────────────
+let hChart = null;
+async function showHistory(id, label) {
+  const r    = await fetch(`/monitor/${id}/history/`);
+  const data = await r.json();
+  document.getElementById('histTitle').textContent = label + ' — History';
+  document.getElementById('histModal').style.display = 'flex';
+  const checks = data.checks.slice().reverse();
+  if (hChart) hChart.destroy();
+  hChart = new Chart(document.getElementById('histChart'), {
+    type: 'line',
+    data: {
+      labels: checks.map(c => new Date(c.ts).toLocaleTimeString()),
+      datasets: [{ label: 'ms', data: checks.map(c=>c.ms),
+        borderColor:'#58a6ff', backgroundColor:'rgba(88,166,255,.1)',
+        tension:.3, pointRadius:2, fill:true }]
+    },
+    options: { plugins:{legend:{labels:{color:'#8b949e'}}},
+               scales:{ x:{ticks:{color:'#8b949e',maxTicksLimit:8},grid:{color:'#21262d'}},
+                        y:{ticks:{color:'#8b949e'},grid:{color:'#21262d'}} } }
+  });
+  document.getElementById('histTable').innerHTML = `
+    <table style="width:100%;border-collapse:collapse;">
+      <thead><tr style="color:var(--text-muted);font-size:10px;text-transform:uppercase;">
+        <th style="padding:4px 8px;text-align:left;">Time</th>
+        <th style="padding:4px 8px;text-align:left;">Status</th>
+        <th style="padding:4px 8px;text-align:left;">Response</th>
+        <th style="padding:4px 8px;text-align:left;">TLS</th>
+      </tr></thead>
+      <tbody>${checks.slice(-30).reverse().map(c=>`
+        <tr style="border-bottom:1px solid var(--border);">
+          <td style="padding:4px 8px;font-family:monospace;">${new Date(c.ts).toLocaleTimeString()}</td>
+          <td style="padding:4px 8px;color:${c.is_up?'var(--green)':'var(--red)'};">${c.status||(c.is_up?'OK':'DOWN')}</td>
+          <td style="padding:4px 8px;">${c.ms?c.ms+'ms':'—'}</td>
+          <td style="padding:4px 8px;font-family:monospace;">${c.tls||'—'}</td>
+        </tr>`).join('')}
+      </tbody>
+    </table>`;
+}
+
+document.getElementById('addUrl').addEventListener('keydown', e => { if(e.key==='Enter') addTarget(); });
+
+// Auto-start all existing targets on page load
+document.addEventListener('DOMContentLoaded', () => {
+  document.querySelectorAll('.target-card[data-id]').forEach(card => {
+    startMonitor(parseInt(card.dataset.id));
+  });
+});
+</script>
+
+<style>
+.target-card {
+  background:var(--bg2); border:1px solid var(--border);
+  border-radius:var(--radius); overflow:hidden; transition:border-color .2s;
+}
+.target-card:hover { border-color:var(--accent2); }
+.target-card-header {
+  display:flex; align-items:flex-start; justify-content:space-between;
+  padding:14px 16px 10px; border-bottom:1px solid var(--border);
+}
+.target-label { font-size:14px; font-weight:600; color:var(--text); }
+.target-url   { font-size:11px; color:var(--text-muted); font-family:monospace; margin-top:2px; }
+.target-metrics { display:flex; border-bottom:1px solid var(--border); }
+.metric { flex:1; padding:10px 12px; border-right:1px solid var(--border); display:flex; flex-direction:column; gap:3px; }
+.metric:last-child { border-right:none; }
+.metric-label { font-size:10px; color:var(--text-muted); text-transform:uppercase; letter-spacing:.4px; }
+.metric-val   { font-size:14px; font-weight:700; color:var(--text); }
+.check-log    { max-height:180px; overflow-y:auto; }
+.check-row-wait { padding:10px 16px; font-size:11px; color:var(--text-muted); }
+.check-row {
+  display:flex; align-items:center; gap:10px;
+  padding:6px 16px; border-bottom:1px solid var(--border);
+  border-left:3px solid transparent; font-size:11px;
+  animation:rowFlash .5s ease;
+}
+.check-row:last-child { border-bottom:none; }
+.check-time   { color:var(--text-muted); font-family:monospace; min-width:62px; flex-shrink:0; }
+.check-status { font-weight:700; min-width:34px; flex-shrink:0; }
+.check-ms     { min-width:52px; flex-shrink:0; }
+.check-detail { color:var(--text-muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1; }
+.target-footer { display:flex; gap:8px; padding:10px 16px; border-top:1px solid var(--border); background:var(--bg3); }
+.status-dot.unknown { background:var(--text-muted); }
+@keyframes rowFlash { from{background:rgba(88,166,255,.14);} to{background:transparent;} }
+</style>
+{% endblock %}

@@ -1,0 +1,4 @@
+django>=4.2
+djangorestframework>=3.14
+pyshark>=0.6
+requests>=2.31
